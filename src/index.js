@@ -388,14 +388,12 @@ async function readAlbum(env) {
 
 async function refreshAlbum(env) {
   const data = await fetchSharedAlbum(env.ALBUM_TOKEN);
-  // iCloud sometimes answers 200 with an empty album (throttling?) — never let
-  // that wipe a real one
+  // iCloud sometimes answers 200 with an empty album (itemsReturned: 0) even
+  // though the photos still exist — never store that, so a real album is never
+  // wiped and an empty first fetch gets retried by the next cron
   if (!data.photos.length) {
-    const old = await readAlbum(env);
-    if (old?.photos.length) {
-      console.warn("icloud returned an empty album; keeping the stored one");
-      return old;
-    }
+    console.warn("icloud returned an empty album; not storing it");
+    return (await readAlbum(env)) || data;
   }
   await env.DB.prepare(
     "INSERT INTO album_cache (key, value, updated_at) VALUES ('album', ?, unixepoch()) " +
@@ -406,7 +404,7 @@ async function refreshAlbum(env) {
   return data;
 }
 
-// only blocks if there's no listing at all yet (first request after setup)
+// only blocks while there's no non-empty listing yet (first requests after setup)
 async function getAlbum(env) {
   return (await readAlbum(env)) || refreshAlbum(env);
 }
