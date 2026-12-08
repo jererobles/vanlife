@@ -33,9 +33,10 @@ const map = L.map("map", { zoomControl: false, attributionControl: true });
 L.control.zoom({ position: "bottomright" }).addTo(map);
 
 // tiles follow the system theme: sunny voyager by day, cozy dark by night 🌙
+// carto tiles go through the worker, which adds the api key server-side
 const TILE_URLS = {
-  light: "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
-  dark: "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+  light: "/api/tiles/light/{z}/{x}/{y}{r}.png",
+  dark: "/api/tiles/dark/{z}/{x}/{y}{r}.png",
 };
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const tileLayer = L.tileLayer(TILE_URLS[darkQuery.matches ? "dark" : "light"], {

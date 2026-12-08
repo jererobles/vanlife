@@ -34,6 +34,9 @@ Add repo secrets in GitHub → Settings → Secrets → Actions:
   plus *Zone → Workers Routes: Edit* and *Zone → DNS: Edit* on your zone if you use a custom domain
   (`routes` in `wrangler.jsonc` — change or delete it for your own domain)
 - `CLOUDFLARE_ACCOUNT_ID` — from the Cloudflare dashboard sidebar
+- `CARTO_KEY` — a free [CARTO basemaps key](https://carto.com/basemaps/apikey). the worker
+  proxies map tiles at `/api/tiles/…` and adds it server-side, so it never reaches the browser.
+  for local dev: `npx wrangler dev --var CARTO_KEY:…` (not in `.dev.vars`, that file is committed)
 - `INGEST_TOKEN` (optional) — any long random string; CI keeps the worker's
   ingest secret in sync with it, so you never have to run `wrangler secret put`
 
