@@ -682,9 +682,9 @@ function renderStatsPanel(s) {
       tile("🛌", fmtDur(s.longestStop.seconds), t("stLongestStop"),
         `${s.longestStop.place ? escapeHtml(s.longestStop.place) + " · " : ""}${fmtDay(s.longestStop.startTs)}`)
     );
-  /* if (s.topSpeed)
+  if (s.topSpeed)
     tiles.push(tile("🚀", `${s.topSpeed.kmh} km/h`, t("stFastest"), fmtDay(s.topSpeed.ts)));
-  if (s.avgMovingKmh) tiles.push(tile("🌊", `${s.avgMovingKmh} km/h`, t("stAvg"), t("stAvgSub"))); */
+  if (s.avgMovingKmh) tiles.push(tile("🌊", `${s.avgMovingKmh} km/h`, t("stAvg"), t("stAvgSub")));
   if (s.topCity)
     tiles.push(tile("🏙", escapeHtml(s.topCity.name), t("stTopCity"), fmtDur(s.topCity.seconds)));
   if (s.highest)
