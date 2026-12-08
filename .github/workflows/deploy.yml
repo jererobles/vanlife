@@ -41,6 +41,13 @@ jobs:
       - name: apply schema
         run: npx wrangler d1 execute vanlife --remote --file=schema.sql -y
 
+      # one-off: refill the photo album listing if it's empty (see the file)
+      - name: restore album listing
+        run: |
+          if [ -f scripts/restore-album.sql ]; then
+            npx wrangler d1 execute vanlife --remote --file=scripts/restore-album.sql -y
+          fi
+
       - name: deploy worker
         run: npx wrangler deploy
 
