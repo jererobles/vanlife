@@ -454,19 +454,11 @@ function renderPhotos(photos) {
     const entry = { members: c.members };
     const marker =
       c.members.length === 1 ? singlePhotoMarker(entry) : stackMarker(entry);
+    // leaflet rebuilds the icon's DOM every time a marker is (re-)added, e.g.
+    // when the replay hides and reveals it, so wire the fade-in on each add
+    marker.on("add", () => wireThumb(marker));
     marker.setLatLng([lat, lon]).addTo(photoLayer);
     photoMarkers.set(key, { marker, entry, lat, lon });
-
-    // fade in once loaded (the frame shimmers until then)
-    const img = marker.getElement()?.querySelector("img");
-    if (img) {
-      const done = () => {
-        img.classList.add("loaded");
-        loadedThumbs.add(img.getAttribute("src"));
-      };
-      if (img.complete && img.naturalWidth) done();
-      else img.addEventListener("load", done);
-    }
   }
 
   // clusters that dissolved (zoom change, album edits) fade away
@@ -479,6 +471,18 @@ function renderPhotos(photos) {
 
   if (latestPoints.length) renderStats(latestPoints);
   renderShoebox();
+}
+
+// fade a marker's thumbnail in once loaded (the frame shimmers until then)
+function wireThumb(marker) {
+  const img = marker.getElement()?.querySelector("img");
+  if (!img) return;
+  const done = () => {
+    img.classList.add("loaded");
+    loadedThumbs.add(img.getAttribute("src"));
+  };
+  if (loadedThumbs.has(img.getAttribute("src")) || (img.complete && img.naturalWidth)) done();
+  else img.addEventListener("load", done, { once: true });
 }
 
 function polaroidBox(photo) {
