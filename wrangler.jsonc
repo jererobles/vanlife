@@ -31,5 +31,7 @@
   // custom domain lives in config so every deploy re-creates it (and its DNS
   // record) — it was dashboard-only before and silently vanished
   "routes": [{ "pattern": "vanlife.jererobles.me", "custom_domain": true }],
+  // refresh the iCloud album + copy new thumbnails into D1
+  "triggers": { "crons": ["*/30 * * * *"] },
   "observability": { "enabled": true }
 }
