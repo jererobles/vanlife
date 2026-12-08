@@ -367,30 +367,36 @@ async function getPoints(env, url) {
 
 // ---------------------------------------------------------------- photos ---
 // Reads the public web feed of an iCloud shared album ("sharedstreams" API).
-// iCloud is slow (the album listing can take 30s+) and its signed asset URLs
-// rotate, so viewers never talk to it directly:
-//   - the album listing lives in D1 (one copy for every datacenter), refreshed
-//     by the cron and, if a viewer finds it stale, in the background
+// The album listing ("webstream") takes ~30s+, and the signed asset URLs it
+// leads to expire, so viewers never talk to iCloud for it:
+//   - the listing (guids + checksums, no URLs) lives in D1 for good; the cron
+//     refreshes it to pick up added/removed photos. a viewer-triggered refresh
+//     would be cut off by the 30s waitUntil limit, so viewers never start one
+//   - signed URLs are resolved per photo, on demand ("webasseturls", ~1s)
 //   - thumbnails are copied into D1 once (cron backfills, or on first view),
-//     so a cold datacenter reads D1 instead of iCloud
-//   - full-size images (only fetched when someone taps a photo) come from
-//     iCloud on demand, cached per datacenter
-// D1 instead of R2/KV on purpose: no extra bucket, binding or token permission.
+//     so no datacenter is ever cold; full-size images (fetched only on tap)
+//     come from iCloud, cached per datacenter
+// D1 instead of R2/KV on purpose: nothing extra to enable, bind or grant.
 
-// the cron refreshes every 30 min; viewers only kick a background refresh if it
-// stalled (a viewer-triggered one may be cut off, iCloud can take 30s+)
-const PHOTOS_FRESH_S = 45 * 60;
-const PHOTOS_USABLE_S = 3 * 3600; // signed iCloud URLs stay valid at least this long
 const PHOTO_TTL_S = 365 * 86400; // a guid's image never changes (checksum guards edits)
-const THUMBS_PER_RUN = 30; // cron backfill; free plan allows 50 external fetches per run
+const THUMBS_PER_RUN = 25; // cron backfill; one webasseturls call resolves 25 guids
 
 async function readAlbum(env) {
-  const row = await env.DB.prepare("SELECT value, updated_at FROM album_cache WHERE key = 'album'").first();
-  return row ? { data: JSON.parse(row.value), age: Date.now() / 1000 - row.updated_at } : null;
+  const row = await env.DB.prepare("SELECT value FROM album_cache WHERE key = 'album'").first();
+  return row ? JSON.parse(row.value) : null;
 }
 
 async function refreshAlbum(env) {
   const data = await fetchSharedAlbum(env.ALBUM_TOKEN);
+  // iCloud sometimes answers 200 with an empty album (throttling?) — never let
+  // that wipe a real one
+  if (!data.photos.length) {
+    const old = await readAlbum(env);
+    if (old?.photos.length) {
+      console.warn("icloud returned an empty album; keeping the stored one");
+      return old;
+    }
+  }
   await env.DB.prepare(
     "INSERT INTO album_cache (key, value, updated_at) VALUES ('album', ?, unixepoch()) " +
       "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
@@ -400,27 +406,27 @@ async function refreshAlbum(env) {
   return data;
 }
 
-// the album with its signed iCloud URLs; internal only, viewers get stable /api/photo/… URLs
-async function getAlbum(env, ctx) {
-  const cached = await readAlbum(env);
-  if (cached && cached.age < PHOTOS_USABLE_S) {
-    if (cached.age > PHOTOS_FRESH_S) ctx.waitUntil(refreshAlbum(env).catch(() => {}));
-    return cached.data;
-  }
-  return refreshAlbum(env);
+// only blocks if there's no listing at all yet (first request after setup)
+async function getAlbum(env) {
+  return (await readAlbum(env)) || refreshAlbum(env);
 }
 
 async function getPhotos(env, ctx, url) {
   if (!env.ALBUM_TOKEN) {
     return json({ photos: [], note: "set ALBUM_TOKEN to sync an iCloud shared album" });
   }
-  const data = await getAlbum(env, ctx);
-  const photos = data.photos.map(({ thumbSum, ...p }) => ({
-    ...p,
-    thumb: p.thumb && `/api/photo/${p.guid}/thumb`,
+  const data = await getAlbum(env);
+  const photos = data.photos.map((p) => ({
+    guid: p.guid,
+    caption: p.caption,
+    by: p.by,
+    takenAt: p.takenAt,
+    width: p.width,
+    height: p.height,
+    thumb: `/api/photo/${p.guid}/thumb`,
     url: `/api/photo/${p.guid}/full`,
   }));
-  const res = json({ ...data, photos });
+  const res = json({ album: data.album, photos });
   res.headers.set("Cache-Control", "public, max-age=300");
   return res;
 }
@@ -453,61 +459,68 @@ async function photoImage(env, ctx, url) {
     if (row) return imageResponse(new Uint8Array(row.data), row.type);
   }
 
-  const data = await getAlbum(env, ctx);
+  const data = await getAlbum(env);
   const photo = data.photos.find((p) => p.guid === guid);
   if (!photo) return json({ error: "not found" }, 404);
+  const urls = await resolveUrls(env.ALBUM_TOKEN, data.host, [guid]);
 
   if (kind === "thumb") {
-    const saved = await storeThumb(env, photo);
+    const saved = await storeThumb(env, photo, urls);
     if (!saved) return new Response(null, { status: 502 });
     return imageResponse(saved.bytes, saved.type);
   }
-  const upstream = await fetch(photo.url);
-  if (!upstream.ok) return new Response(null, { status: 502 });
+  const src = urls[photo.fullSum];
+  const upstream = src && (await fetch(src));
+  if (!upstream?.ok) return new Response(null, { status: 502 });
   return imageResponse(upstream.body, upstream.headers.get("Content-Type"));
 }
 
-async function storeThumb(env, photo) {
-  const upstream = await fetch(photo.thumb || photo.url);
+async function storeThumb(env, photo, urls) {
+  const src = urls[photo.thumbSum] || urls[photo.fullSum];
+  if (!src) return null;
+  const upstream = await fetch(src);
   if (!upstream.ok) return null;
   const bytes = new Uint8Array(await upstream.arrayBuffer());
   const type = upstream.headers.get("Content-Type") || "image/jpeg";
   await env.DB.prepare(
     "INSERT OR REPLACE INTO photo_thumbs (guid, checksum, type, data) VALUES (?, ?, ?, ?)"
   )
-    .bind(photo.guid, photo.thumbSum || "", type, bytes)
+    .bind(photo.guid, photo.thumbSum, type, bytes)
     .run();
   return { bytes, type };
 }
 
-// cron: keep the album listing fresh and copy thumbs nobody has viewed yet
+// cron: pick up added/removed photos and copy thumbs nobody has viewed yet
 async function syncAlbum(env) {
   if (!env.ALBUM_TOKEN) return;
   const data = await refreshAlbum(env);
+  if (!data.photos.length) return;
+
   const { results } = await env.DB.prepare("SELECT guid, checksum FROM photo_thumbs").all();
   const have = new Map(results.map((r) => [r.guid, r.checksum]));
-  const missing = data.photos.filter((p) => have.get(p.guid) !== (p.thumbSum || ""));
-  for (const photo of missing.slice(0, THUMBS_PER_RUN)) {
-    await storeThumb(env, photo).catch(() => {});
+  const missing = data.photos.filter((p) => have.get(p.guid) !== p.thumbSum).slice(0, THUMBS_PER_RUN);
+  if (missing.length) {
+    const urls = await resolveUrls(env.ALBUM_TOKEN, data.host, missing.map((p) => p.guid));
+    for (const photo of missing) await storeThumb(env, photo, urls).catch(() => {});
   }
-  // photos removed from the album
+
   const live = new Set(data.photos.map((p) => p.guid));
-  const gone = results.filter((r) => !live.has(r.guid)).map((r) => r.guid);
-  for (const guid of gone) await env.DB.prepare("DELETE FROM photo_thumbs WHERE guid = ?").bind(guid).run();
+  for (const r of results) {
+    if (!live.has(r.guid)) await env.DB.prepare("DELETE FROM photo_thumbs WHERE guid = ?").bind(r.guid).run();
+  }
 }
 
+// the album listing: metadata + derivative checksums, no (expiring) URLs
 async function fetchSharedAlbum(token) {
   const stream = await icloudPost("p01-sharedstreams.icloud.com", token, "webstream", {
     streamCtag: null,
   });
-  const host = stream.host;
 
   const items = (stream.data.photos || [])
     .filter((p) => p.mediaAssetType !== "video")
-    .sort((a, b) => Date.parse(a.dateCreated || 0) - Date.parse(b.dateCreated || 0))
-    .slice(-300); // stay well under the worker subrequest budget
+    .sort((a, b) => Date.parse(a.dateCreated || 0) - Date.parse(b.dateCreated || 0));
 
-  const metas = [];
+  const photos = [];
   for (const p of items) {
     const ds = Object.values(p.derivatives || {})
       .filter((d) => d.checksum)
@@ -516,7 +529,7 @@ async function fetchSharedAlbum(token) {
     // smallest real derivative — markers are tiny, so favor the lightest file
     const thumb = ds.find((d) => Number(d.width) > 0) || ds[0];
     const full = ds[ds.length - 1];
-    metas.push({
+    photos.push({
       guid: p.photoGuid,
       caption: p.caption || "",
       by: p.contributorFullName || "",
@@ -525,41 +538,23 @@ async function fetchSharedAlbum(token) {
       takenAt: p.dateCreated || null,
       width: Number(full.width) || null,
       height: Number(full.height) || null,
-      thumbChecksum: thumb.checksum,
-      fullChecksum: full.checksum,
+      thumbSum: thumb.checksum,
+      fullSum: full.checksum,
     });
   }
+  return { album: stream.data.streamName || "", host: stream.host, photos };
+}
 
-  // resolve checksums -> signed URLs; chunks fetched in parallel
+// checksum -> freshly signed URL, for up to 25 guids per call
+async function resolveUrls(token, host, guids) {
+  const r = await icloudPost(host || "p01-sharedstreams.icloud.com", token, "webasseturls", {
+    photoGuids: guids,
+  });
   const urls = {};
-  const guids = metas.map((m) => m.guid);
-  const chunks = [];
-  for (let i = 0; i < guids.length; i += 25) chunks.push(guids.slice(i, i + 25));
-  const results = await Promise.all(
-    chunks.map((c) => icloudPost(host, token, "webasseturls", { photoGuids: c }))
-  );
-  for (const r of results) {
-    for (const [checksum, v] of Object.entries(r.data.items || {})) {
-      urls[checksum] = `https://${v.url_location}${v.url_path}`;
-    }
+  for (const [checksum, v] of Object.entries(r.data.items || {})) {
+    urls[checksum] = `https://${v.url_location}${v.url_path}`;
   }
-
-  return {
-    album: stream.data.streamName || "",
-    photos: metas
-      .map((m) => ({
-        guid: m.guid,
-        caption: m.caption,
-        by: m.by,
-        takenAt: m.takenAt,
-        width: m.width,
-        height: m.height,
-        thumb: urls[m.thumbChecksum] || urls[m.fullChecksum] || null,
-        thumbSum: urls[m.thumbChecksum] ? m.thumbChecksum : m.fullChecksum,
-        url: urls[m.fullChecksum] || null,
-      }))
-      .filter((p) => p.url),
-  };
+  return urls;
 }
 
 // Apple bounces requests to the right shard with a 330 + X-Apple-MMe-Host.
