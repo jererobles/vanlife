@@ -375,6 +375,13 @@ function renderStats(points) {
 let photoCount = 0;
 let unplacedPhotos = [];
 const photoMarkers = new Map(); // cluster key -> {marker, entry, lat, lon}
+// thumbs this page already loaded: markers rebuilt on zoom show them at once
+// instead of shimmering + fading in again
+const loadedThumbs = new Set();
+const thumbImg = (photo) =>
+  loadedThumbs.has(photo.thumb)
+    ? `<img src="${photo.thumb}" class="loaded" decoding="async" alt="">`
+    : `<img src="${photo.thumb}" loading="lazy" decoding="async" alt="">`;
 
 const PHOTO_BOX = 52; // longest side of a polaroid, px
 const PHOTO_STEM = 12; // room under the frame for the gps dot
@@ -432,9 +439,7 @@ function renderPhotos(photos) {
     const lat = c.members.length === 1 ? c.members[0].lat : center.lat;
     const lon = c.members.length === 1 ? c.members[0].lon : center.lng;
 
-    // same cluster as before: keep the marker (and its already-loaded images) —
-    // recreating them every refresh made the browser re-download thumbnails
-    // whenever the signed URLs rotated
+    // same cluster as before: keep the marker (and its already-loaded image)
     const kept = photoMarkers.get(key);
     if (kept) {
       if (kept.lat !== lat || kept.lon !== lon) {
@@ -452,16 +457,15 @@ function renderPhotos(photos) {
     marker.setLatLng([lat, lon]).addTo(photoLayer);
     photoMarkers.set(key, { marker, entry, lat, lon });
 
-    // fade in once loaded (the frame shimmers until then), and if a cached
-    // signed URL has expired, retry with the latest one
+    // fade in once loaded (the frame shimmers until then)
     const img = marker.getElement()?.querySelector("img");
     if (img) {
-      if (img.complete && img.naturalWidth) img.classList.add("loaded");
-      else img.addEventListener("load", () => img.classList.add("loaded"));
-      img.addEventListener("error", () => {
-        const fresh = entry.members[entry.members.length - 1].photo.thumb;
-        if (img.src !== fresh) img.src = fresh;
-      });
+      const done = () => {
+        img.classList.add("loaded");
+        loadedThumbs.add(img.getAttribute("src"));
+      };
+      if (img.complete && img.naturalWidth) done();
+      else img.addEventListener("load", done);
     }
   }
 
@@ -494,7 +498,7 @@ function singlePhotoMarker(entry) {
   const tilt = (hashish(m.photo.guid) % 13) - 6;
   const icon = L.divIcon({
     className: "photo-marker",
-    html: `<div class="frame" style="--tilt:${tilt}deg"><img src="${m.photo.thumb}" loading="lazy" decoding="async" alt=""></div><span class="gps-dot"></span>`,
+    html: `<div class="frame" style="--tilt:${tilt}deg">${thumbImg(m.photo)}</div><span class="gps-dot"></span>`,
     iconSize: [w, h + PHOTO_STEM],
     iconAnchor: [w / 2, h + PHOTO_STEM - 5], // the gps dot sits exactly on the spot
     popupAnchor: [0, -(h + PHOTO_STEM)],
@@ -514,7 +518,7 @@ function stackMarker(entry) {
     html: `
       <div class="frame ghost" style="--tilt:9deg"></div>
       <div class="frame ghost" style="--tilt:-8deg"></div>
-      <div class="frame" style="--tilt:-2deg"><img src="${newest.photo.thumb}" loading="lazy" decoding="async" alt=""></div>
+      <div class="frame" style="--tilt:-2deg">${thumbImg(newest.photo)}</div>
       <span class="count">${entry.members.length}</span>
       <span class="gps-dot"></span>`,
     iconSize: [w, h + PHOTO_STEM],

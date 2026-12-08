@@ -4,6 +4,7 @@
 //   POST /api/ingest   store location points (Overland batches or simple JSON)
 //   GET  /api/points   route history, oldest -> newest
 //   GET  /api/photos   public iCloud shared album, cached ~10 min
+//   GET  /api/photo/:guid/(thumb|full)   that album's images, edge-cached at a stable URL
 //   GET  /api/config   trip name etc. for the frontend
 //   GET  /api/tiles/:style/:z/:x/:y(@2x).png   carto basemap proxy (keeps CARTO_KEY server-side)
 
@@ -36,6 +37,7 @@ function handleApi(request, env, ctx, url) {
   if (pathname === "/api/backfill" && method === "POST") return backfill(request, env, url);
   if (pathname === "/api/points" && method === "GET") return getPoints(env, url);
   if (pathname === "/api/photos" && method === "GET") return getPhotos(env, ctx, url);
+  if (pathname.startsWith("/api/photo/") && method === "GET") return photoImage(env, ctx, url);
   if (pathname === "/api/stats" && method === "GET") return statsHandler(env, ctx, url);
   if (pathname.startsWith("/api/tiles/") && method === "GET") return tile(env, ctx, url);
   if (pathname === "/api/config" && method === "GET") {
@@ -367,20 +369,21 @@ async function getPoints(env, url) {
 const PHOTOS_FRESH_S = 600; // refresh in the background after this
 const PHOTOS_USABLE_S = 3 * 3600; // serve stale up to this long (URLs still valid)
 
-async function getPhotos(env, ctx, url) {
-  if (!env.ALBUM_TOKEN) {
-    return json({ photos: [], note: "set ALBUM_TOKEN to sync an iCloud shared album" });
-  }
+const PHOTO_TTL_S = 365 * 86400; // an image never changes for a given guid
+
+// the album with its signed iCloud URLs, stale-while-revalidate in the edge
+// cache. internal only: viewers get stable /api/photo/… URLs instead
+async function getAlbum(env, ctx, origin) {
   const cache = caches.default;
-  const cacheKey = new Request(`${url.origin}/api/photos`);
+  const cacheKey = new Request(`${origin}/internal/album`);
 
   const refresh = async () => {
     const data = await fetchSharedAlbum(env.ALBUM_TOKEN);
     const res = json(data);
     res.headers.set("Cache-Control", `public, max-age=${PHOTOS_USABLE_S}`);
     res.headers.set("X-Fetched-At", String(Date.now()));
-    await cache.put(cacheKey, res.clone());
-    return res;
+    await cache.put(cacheKey, res);
+    return data;
   };
 
   const hit = await cache.match(cacheKey);
@@ -388,10 +391,56 @@ async function getPhotos(env, ctx, url) {
     const age = (Date.now() - Number(hit.headers.get("X-Fetched-At") || 0)) / 1000;
     if (age < PHOTOS_USABLE_S) {
       if (age > PHOTOS_FRESH_S) ctx.waitUntil(refresh().catch(() => {}));
-      return hit;
+      return hit.json();
     }
   }
   return refresh();
+}
+
+async function getPhotos(env, ctx, url) {
+  if (!env.ALBUM_TOKEN) {
+    return json({ photos: [], note: "set ALBUM_TOKEN to sync an iCloud shared album" });
+  }
+  const data = await getAlbum(env, ctx, url.origin);
+  // signed iCloud URLs rotate on every refresh (busting the browser cache) and
+  // the iCloud CDN is slow; stable same-origin URLs fix both
+  const photos = data.photos.map((p) => ({
+    ...p,
+    thumb: p.thumb && `/api/photo/${p.guid}/thumb`,
+    url: `/api/photo/${p.guid}/full`,
+  }));
+  const res = json({ ...data, photos });
+  res.headers.set("Cache-Control", "public, max-age=300");
+  return res;
+}
+
+const PHOTO_RE = /^\/api\/photo\/([A-Za-z0-9-]{1,64})\/(thumb|full)$/;
+
+async function photoImage(env, ctx, url) {
+  const m = url.pathname.match(PHOTO_RE);
+  if (!m || !env.ALBUM_TOKEN) return json({ error: "not found" }, 404);
+  const [, guid, kind] = m;
+
+  const cache = caches.default;
+  const cacheKey = new Request(`${url.origin}${url.pathname}`);
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit;
+
+  const data = await getAlbum(env, ctx, url.origin);
+  const photo = data.photos.find((p) => p.guid === guid);
+  const src = photo && (kind === "thumb" ? photo.thumb || photo.url : photo.url);
+  if (!src) return json({ error: "not found" }, 404);
+
+  const upstream = await fetch(src);
+  if (!upstream.ok) return new Response(null, { status: 502 });
+  const res = new Response(upstream.body, {
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
+      "Cache-Control": `public, max-age=${PHOTO_TTL_S}, immutable`,
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, res.clone()));
+  return res;
 }
 
 async function fetchSharedAlbum(token) {
