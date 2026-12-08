@@ -30,7 +30,9 @@ npm run deploy   # ship it
 
 Add repo secrets in GitHub → Settings → Secrets → Actions:
 
-- `CLOUDFLARE_API_TOKEN` — an API token with *Workers Scripts: Edit* + *D1: Edit* permissions
+- `CLOUDFLARE_API_TOKEN` — an API token with *Workers Scripts: Edit* + *D1: Edit* permissions,
+  plus *Zone → Workers Routes: Edit* and *Zone → DNS: Edit* on your zone if you use a custom domain
+  (`routes` in `wrangler.jsonc` — change or delete it for your own domain)
 - `CLOUDFLARE_ACCOUNT_ID` — from the Cloudflare dashboard sidebar
 - `INGEST_TOKEN` (optional) — any long random string; CI keeps the worker's
   ingest secret in sync with it, so you never have to run `wrangler secret put`

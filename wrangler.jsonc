@@ -28,5 +28,8 @@
     // ignore points closer together than this many seconds
     "MIN_GAP_SECONDS": "120"
   },
+  // custom domain lives in config so every deploy re-creates it (and its DNS
+  // record) — it was dashboard-only before and silently vanished
+  "routes": [{ "pattern": "vanlife.jererobles.me", "custom_domain": true }],
   "observability": { "enabled": true }
 }
