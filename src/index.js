@@ -5,6 +5,7 @@
 //   GET  /api/points   route history, oldest -> newest
 //   GET  /api/photos   public iCloud shared album, cached ~10 min
 //   GET  /api/config   trip name etc. for the frontend
+//   GET  /api/tiles/:style/:z/:x/:y(@2x).png   carto basemap proxy (keeps CARTO_KEY server-side)
 
 import { statsHandler } from "./stats.js";
 
@@ -36,6 +37,7 @@ function handleApi(request, env, ctx, url) {
   if (pathname === "/api/points" && method === "GET") return getPoints(env, url);
   if (pathname === "/api/photos" && method === "GET") return getPhotos(env, ctx, url);
   if (pathname === "/api/stats" && method === "GET") return statsHandler(env, ctx, url);
+  if (pathname.startsWith("/api/tiles/") && method === "GET") return tile(env, ctx, url);
   if (pathname === "/api/config" && method === "GET") {
     return json({
       name: env.TRIP_NAME || "our little adventure",
@@ -44,6 +46,42 @@ function handleApi(request, env, ctx, url) {
     });
   }
   return json({ error: "not found" }, 404);
+}
+
+// ----------------------------------------------------------------- tiles ---
+// carto basemaps need ?key= since autumn 2026. proxying keeps the key out of the
+// browser (and git); the edge cache means most tiles never reach carto at all.
+
+const TILE_STYLES = { light: "rastertiles/voyager", dark: "dark_all" };
+const TILE_RE = /^\/api\/tiles\/(light|dark)\/(\d{1,2})\/(\d{1,7})\/(\d{1,7})(@2x)?\.png$/;
+const TILE_TTL_S = 30 * 86400;
+
+async function tile(env, ctx, url) {
+  const m = url.pathname.match(TILE_RE);
+  if (!m) return json({ error: "not found" }, 404);
+  const [, style, z, x, y, retina = ""] = m;
+  if (+z > 20 || +x >= 2 ** +z || +y >= 2 ** +z) return json({ error: "not found" }, 404);
+  if (!env.CARTO_KEY) return json({ error: "CARTO_KEY not configured" }, 503);
+
+  const cache = caches.default;
+  const cacheKey = new Request(`${url.origin}${url.pathname}`); // drop any query string
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit;
+
+  const sub = "abcd"[(+x + +y) % 4];
+  const upstream = await fetch(
+    `https://${sub}.basemaps.cartocdn.com/${TILE_STYLES[style]}/${z}/${x}/${y}${retina}.png?key=${encodeURIComponent(env.CARTO_KEY)}`
+  );
+  if (!upstream.ok) return new Response(null, { status: upstream.status });
+
+  const res = new Response(upstream.body, {
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") || "image/png",
+      "Cache-Control": `public, max-age=${TILE_TTL_S}`,
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, res.clone()));
+  return res;
 }
 
 // ---------------------------------------------------------------- ingest ---

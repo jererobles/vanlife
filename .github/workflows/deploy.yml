@@ -55,3 +55,14 @@ jobs:
           else
             echo "no INGEST_TOKEN repo secret set, skipping"
           fi
+
+      # carto basemaps key for the /api/tiles proxy — add a CARTO_KEY repo secret
+      - name: sync carto key
+        env:
+          CARTO_KEY: ${{ secrets.CARTO_KEY }}
+        run: |
+          if [ -n "$CARTO_KEY" ]; then
+            echo "$CARTO_KEY" | npx wrangler secret put CARTO_KEY
+          else
+            echo "no CARTO_KEY repo secret set, skipping (map tiles will 503)"
+          fi
