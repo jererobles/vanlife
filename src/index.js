@@ -28,6 +28,10 @@ export default {
     res.headers.set("Access-Control-Allow-Origin", "*");
     return res;
   },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(syncAlbum(env));
+  },
 };
 
 function handleApi(request, env, ctx, url) {
@@ -363,48 +367,55 @@ async function getPoints(env, url) {
 
 // ---------------------------------------------------------------- photos ---
 // Reads the public web feed of an iCloud shared album ("sharedstreams" API).
-// Stale-while-revalidate: viewers always get an instant cached answer; a
-// background refresh keeps the signed asset URLs fresh (they expire in hours).
+// iCloud is slow (the album listing can take 30s+) and its signed asset URLs
+// rotate, so viewers never talk to it directly:
+//   - the album listing lives in D1 (one copy for every datacenter), refreshed
+//     by the cron and, if a viewer finds it stale, in the background
+//   - thumbnails are copied into D1 once (cron backfills, or on first view),
+//     so a cold datacenter reads D1 instead of iCloud
+//   - full-size images (only fetched when someone taps a photo) come from
+//     iCloud on demand, cached per datacenter
+// D1 instead of R2/KV on purpose: no extra bucket, binding or token permission.
 
-const PHOTOS_FRESH_S = 600; // refresh in the background after this
-const PHOTOS_USABLE_S = 3 * 3600; // serve stale up to this long (URLs still valid)
+// the cron refreshes every 30 min; viewers only kick a background refresh if it
+// stalled (a viewer-triggered one may be cut off, iCloud can take 30s+)
+const PHOTOS_FRESH_S = 45 * 60;
+const PHOTOS_USABLE_S = 3 * 3600; // signed iCloud URLs stay valid at least this long
+const PHOTO_TTL_S = 365 * 86400; // a guid's image never changes (checksum guards edits)
+const THUMBS_PER_RUN = 30; // cron backfill; free plan allows 50 external fetches per run
 
-const PHOTO_TTL_S = 365 * 86400; // an image never changes for a given guid
+async function readAlbum(env) {
+  const row = await env.DB.prepare("SELECT value, updated_at FROM album_cache WHERE key = 'album'").first();
+  return row ? { data: JSON.parse(row.value), age: Date.now() / 1000 - row.updated_at } : null;
+}
 
-// the album with its signed iCloud URLs, stale-while-revalidate in the edge
-// cache. internal only: viewers get stable /api/photo/… URLs instead
-async function getAlbum(env, ctx, origin) {
-  const cache = caches.default;
-  const cacheKey = new Request(`${origin}/internal/album`);
+async function refreshAlbum(env) {
+  const data = await fetchSharedAlbum(env.ALBUM_TOKEN);
+  await env.DB.prepare(
+    "INSERT INTO album_cache (key, value, updated_at) VALUES ('album', ?, unixepoch()) " +
+      "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+  )
+    .bind(JSON.stringify(data))
+    .run();
+  return data;
+}
 
-  const refresh = async () => {
-    const data = await fetchSharedAlbum(env.ALBUM_TOKEN);
-    const res = json(data);
-    res.headers.set("Cache-Control", `public, max-age=${PHOTOS_USABLE_S}`);
-    res.headers.set("X-Fetched-At", String(Date.now()));
-    await cache.put(cacheKey, res);
-    return data;
-  };
-
-  const hit = await cache.match(cacheKey);
-  if (hit) {
-    const age = (Date.now() - Number(hit.headers.get("X-Fetched-At") || 0)) / 1000;
-    if (age < PHOTOS_USABLE_S) {
-      if (age > PHOTOS_FRESH_S) ctx.waitUntil(refresh().catch(() => {}));
-      return hit.json();
-    }
+// the album with its signed iCloud URLs; internal only, viewers get stable /api/photo/… URLs
+async function getAlbum(env, ctx) {
+  const cached = await readAlbum(env);
+  if (cached && cached.age < PHOTOS_USABLE_S) {
+    if (cached.age > PHOTOS_FRESH_S) ctx.waitUntil(refreshAlbum(env).catch(() => {}));
+    return cached.data;
   }
-  return refresh();
+  return refreshAlbum(env);
 }
 
 async function getPhotos(env, ctx, url) {
   if (!env.ALBUM_TOKEN) {
     return json({ photos: [], note: "set ALBUM_TOKEN to sync an iCloud shared album" });
   }
-  const data = await getAlbum(env, ctx, url.origin);
-  // signed iCloud URLs rotate on every refresh (busting the browser cache) and
-  // the iCloud CDN is slow; stable same-origin URLs fix both
-  const photos = data.photos.map((p) => ({
+  const data = await getAlbum(env, ctx);
+  const photos = data.photos.map(({ thumbSum, ...p }) => ({
     ...p,
     thumb: p.thumb && `/api/photo/${p.guid}/thumb`,
     url: `/api/photo/${p.guid}/full`,
@@ -426,21 +437,63 @@ async function photoImage(env, ctx, url) {
   const hit = await cache.match(cacheKey);
   if (hit) return hit;
 
-  const data = await getAlbum(env, ctx, url.origin);
-  const photo = data.photos.find((p) => p.guid === guid);
-  const src = photo && (kind === "thumb" ? photo.thumb || photo.url : photo.url);
-  if (!src) return json({ error: "not found" }, 404);
+  const imageResponse = (body, type) => {
+    const res = new Response(body, {
+      headers: {
+        "Content-Type": type || "image/jpeg",
+        "Cache-Control": `public, max-age=${PHOTO_TTL_S}, immutable`,
+      },
+    });
+    ctx.waitUntil(cache.put(cacheKey, res.clone()));
+    return res;
+  };
 
-  const upstream = await fetch(src);
+  if (kind === "thumb") {
+    const row = await env.DB.prepare("SELECT type, data FROM photo_thumbs WHERE guid = ?").bind(guid).first();
+    if (row) return imageResponse(new Uint8Array(row.data), row.type);
+  }
+
+  const data = await getAlbum(env, ctx);
+  const photo = data.photos.find((p) => p.guid === guid);
+  if (!photo) return json({ error: "not found" }, 404);
+
+  if (kind === "thumb") {
+    const saved = await storeThumb(env, photo);
+    if (!saved) return new Response(null, { status: 502 });
+    return imageResponse(saved.bytes, saved.type);
+  }
+  const upstream = await fetch(photo.url);
   if (!upstream.ok) return new Response(null, { status: 502 });
-  const res = new Response(upstream.body, {
-    headers: {
-      "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
-      "Cache-Control": `public, max-age=${PHOTO_TTL_S}, immutable`,
-    },
-  });
-  ctx.waitUntil(cache.put(cacheKey, res.clone()));
-  return res;
+  return imageResponse(upstream.body, upstream.headers.get("Content-Type"));
+}
+
+async function storeThumb(env, photo) {
+  const upstream = await fetch(photo.thumb || photo.url);
+  if (!upstream.ok) return null;
+  const bytes = new Uint8Array(await upstream.arrayBuffer());
+  const type = upstream.headers.get("Content-Type") || "image/jpeg";
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO photo_thumbs (guid, checksum, type, data) VALUES (?, ?, ?, ?)"
+  )
+    .bind(photo.guid, photo.thumbSum || "", type, bytes)
+    .run();
+  return { bytes, type };
+}
+
+// cron: keep the album listing fresh and copy thumbs nobody has viewed yet
+async function syncAlbum(env) {
+  if (!env.ALBUM_TOKEN) return;
+  const data = await refreshAlbum(env);
+  const { results } = await env.DB.prepare("SELECT guid, checksum FROM photo_thumbs").all();
+  const have = new Map(results.map((r) => [r.guid, r.checksum]));
+  const missing = data.photos.filter((p) => have.get(p.guid) !== (p.thumbSum || ""));
+  for (const photo of missing.slice(0, THUMBS_PER_RUN)) {
+    await storeThumb(env, photo).catch(() => {});
+  }
+  // photos removed from the album
+  const live = new Set(data.photos.map((p) => p.guid));
+  const gone = results.filter((r) => !live.has(r.guid)).map((r) => r.guid);
+  for (const guid of gone) await env.DB.prepare("DELETE FROM photo_thumbs WHERE guid = ?").bind(guid).run();
 }
 
 async function fetchSharedAlbum(token) {
@@ -502,6 +555,7 @@ async function fetchSharedAlbum(token) {
         width: m.width,
         height: m.height,
         thumb: urls[m.thumbChecksum] || urls[m.fullChecksum] || null,
+        thumbSum: urls[m.thumbChecksum] ? m.thumbChecksum : m.fullChecksum,
         url: urls[m.fullChecksum] || null,
       }))
       .filter((p) => p.url),
