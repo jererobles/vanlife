@@ -6,8 +6,10 @@ import world from "./data/countries-110m.json";
 
 const MOVING_KMH = 8; // slower than this between points = not driving
 const GAP_S = 45 * 60; // a logging gap this big breaks streaks
+const SAMPLE_S = 10 * 60; // tracker reports every ~2 min while rolling; longer = it was paused
 const STOP_RADIUS_KM = 0.4; // wiggle allowed while "stopped"
 const MIN_STOP_S = 45 * 60; // shorter pauses aren't stops, just traffic
+const CHILL_KM = 5; // a day under this is a lazy day
 const GEOCODED_STOPS = 8; // only the longest stops get a place name
 
 export async function statsHandler(env, ctx, url) {
@@ -54,7 +56,13 @@ export async function statsHandler(env, ctx, url) {
 function computeStats(pts) {
   if (pts.length < 2) return null;
 
+  // backfilled points (/add, /import) never carry a device speed, and /add
+  // INTERPOLATES their timestamps — positions are real, timing is invented.
+  // so they count for distance, but never for speed or drive streaks.
+  const live = (p) => p.speed != null;
+
   let totalKm = 0, movingS = 0, movingKm = 0;
+  let fuzzyKm = 0, fuzzyS = 0; // moving, but with untrustworthy timing
   let topSpeed = null;
   let drive = null, longestDrive = null;
   const countries = new Map();
@@ -66,6 +74,10 @@ function computeStats(pts) {
     if (p.temp != null && (!hottest || p.temp > hottest.temp)) hottest = { temp: p.temp, ts: p.ts };
     if (p.temp != null && (!coldest || p.temp < coldest.temp)) coldest = { temp: p.temp, ts: p.ts };
     if (!northernmost || p.lat > northernmost.lat) northernmost = { lat: p.lat, lon: p.lon, ts: p.ts };
+    // fastest moment: device speed only. positional speed lies — stale fixes
+    // and interpolated backfill timestamps both produce 180+ km/h phantoms
+    if (p.speed != null && p.speed < 250 && p.speed > (topSpeed?.kmh || 0))
+      topSpeed = { kmh: p.speed, ts: p.ts };
   }
 
   for (let i = 1; i < pts.length; i++) {
@@ -76,16 +88,12 @@ function computeStats(pts) {
     const v = dt > 0 ? (km / dt) * 3600 : 0;
     totalKm += km;
 
-    // fastest moment: trust the device speed; positional speed only fills in
-    // when neither endpoint reported one — a stale fix (old position, fresh
-    // timestamp) makes the interval look far faster than the device ever went
-    if (b.speed != null && b.speed < 250 && b.speed > (topSpeed?.kmh || 0))
-      topSpeed = { kmh: b.speed, ts: b.ts };
-    if (a.speed == null && b.speed == null && !gap && dt >= 120 && v < 200 && v > (topSpeed?.kmh || 0))
-      topSpeed = { kmh: v, ts: b.ts };
-
+    // a 2-min hop at >=8 km/h is driving. a 30-min silence at 12 km/h is
+    // mostly parked + a short hop, and backfill timing is made up — those
+    // get moving time estimated from distance at cruise speed (below)
     const isMoving = !gap && v >= MOVING_KMH;
-    if (isMoving) {
+    const trusted = live(a) && live(b) && dt <= SAMPLE_S;
+    if (isMoving && trusted) {
       movingS += dt;
       movingKm += km;
       if (!drive) drive = { startTs: a.ts, endTs: b.ts, km: 0 };
@@ -95,24 +103,32 @@ function computeStats(pts) {
         longestDrive = { seconds: drive.endTs - drive.startTs, km: drive.km, startTs: drive.startTs };
       }
     } else {
+      if (isMoving) {
+        fuzzyKm += km;
+        fuzzyS += dt;
+      }
       drive = null;
     }
 
-    // time per country, attributed to where the interval started; logging
-    // gaps are skipped — we don't know where the van was in between
-    if (!gap) {
-      const c = countryAt(a.lat, a.lon);
-      if (c) {
-        const e = countries.get(c) || { seconds: 0, km: 0 };
-        e.seconds += dt;
-        e.km += km;
-        countries.set(c, e);
-      }
+    // time per country, attributed to where the interval started. a logging
+    // gap (night at a camp, phone off) counts too when both ends are in the
+    // same country; one straddling a border (ferry!) can't be placed
+    const c = countryAt(a.lat, a.lon);
+    if (c && (!gap || countryAt(b.lat, b.lon) === c)) {
+      const e = countries.get(c) || { seconds: 0, km: 0 };
+      e.seconds += dt;
+      e.km += km;
+      countries.set(c, e);
     }
 
-    const day = new Date(a.ts * 1000).toISOString().slice(0, 10);
+    const day = localDay(a);
     dayKm.set(day, (dayKm.get(day) || 0) + km);
   }
+
+  // fuzzy moving time: as long as the distance takes at cruise speed, but
+  // never longer than the interval actually was
+  const cruise = movingS > 600 ? movingKm / (movingS / 3600) : null;
+  if (cruise) movingS += Math.min(fuzzyS, (fuzzyKm / cruise) * 3600);
 
   // stops: consecutive points that stay within a small circle
   const stops = [];
@@ -127,14 +143,18 @@ function computeStats(pts) {
   if (s && s.endTs - s.startTs >= MIN_STOP_S) stops.push(finishStop(s));
   stops.sort((a, b) => b.seconds - a.seconds);
 
-  let chillDays = 0, driveDays = 0;
-  for (const km of dayKm.values()) km < 5 ? chillDays++ : driveDays++;
+  // every day of the trip counts — a silent day parked somewhere has no
+  // points at all, and that's the laziest day there is
+  let driveDays = 0;
+  for (const km of dayKm.values()) if (km >= CHILL_KM) driveDays++;
+  const totalDays = localDay(pts[pts.length - 1]) - localDay(pts[0]) + 1;
+  const chillDays = totalDays - driveDays;
 
   return {
     generatedAt: Math.floor(Date.now() / 1000),
     totalKm: Math.round(totalKm),
     movingHours: Math.round((movingS / 3600) * 10) / 10,
-    avgMovingKmh: movingS > 600 ? Math.round(movingKm / (movingS / 3600)) : null,
+    avgMovingKmh: cruise ? Math.round(cruise) : null,
     topSpeed: topSpeed && { kmh: Math.round(topSpeed.kmh), ts: topSpeed.ts },
     longestDrive,
     stops: stops.slice(0, 20),
@@ -149,6 +169,10 @@ function computeStats(pts) {
     driveDays,
   };
 }
+
+// day number in local sun time (lon/15 h offset), same trick as the stays on
+// the map — UTC days split evenings in half once you're a few zones east
+const localDay = (p) => Math.floor((p.ts + (p.lon / 15) * 3600) / 86400);
 
 const finishStop = (s) => ({ lat: s.lat, lon: s.lon, startTs: s.startTs, seconds: s.endTs - s.startTs });
 
