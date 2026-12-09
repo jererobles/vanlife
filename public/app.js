@@ -59,7 +59,7 @@ const photoLayer = L.layerGroup().addTo(map);
 const makeVanIcon = () =>
   L.divIcon({
     className: "van-icon" + (tripEnded ? " parked" : ""),
-    html: '<span class="van-emoji">🚐</span>',
+    html: '<span class="van-emoji"><span class="van-glyph">🚐</span></span>',
     iconSize: [40, 40],
     iconAnchor: [20, 20],
   });
@@ -655,6 +655,10 @@ function fmtDur(seconds) {
   return `${m} ${t("u_min")}`;
 }
 
+function fmtClock(ts) {
+  return new Date(ts * 1000).toLocaleTimeString(LOCALE, { hour: "numeric", minute: "2-digit" });
+}
+
 function fmtDay(ts) {
   return new Date(ts * 1000).toLocaleDateString(LOCALE, { month: "short", day: "numeric" });
 }
@@ -732,15 +736,42 @@ $("van-btn").addEventListener("click", () => {
 
 // ------------------------------------------------------------- playback ---
 // replay the whole trip: the route draws itself back in while the van
-// drives it at constant speed, and photos & camps pop up as it passes them
+// drives it at (a fast-forward of) the speed it really went — quick on the
+// motorway, slow through villages — and photos & camps pop up as it passes
 
 const PLAYBACK_MS = 45_000;
+const PLAY_MOVING_KMH = 8; // slower than this between fixes = parked + jitter
+const PLAY_GAP_S = 45 * 60; // longer silences = timing can't be trusted
+const PLAY_CRUISE_KMH = 70; // stand-in speed where the real one is unknown
+const PLAY_MAX_KMH = 200; // device glitches above this are ignored
+const FLIP_WINDOW_KM = 1.5; // look this far back & ahead to judge east vs west
 const playback = { active: false, raf: 0, reveals: [] };
 
 // the growing part of the route, drawn over the dimmed full line
 const playLine = L.polyline([], {
   color: "#f4a9c7", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round", interactive: false,
 });
+
+// real timing for a hop? only live fixes (backfill timestamps are
+// interpolated, i.e. invented) with no long silence in between
+const trustedHop = (a, b) => a.speed != null && b.speed != null && b.ts > a.ts && b.ts - a.ts <= PLAY_GAP_S;
+
+// monotone cubic (Fritsch–Carlson) tangents for y(x): a C1 curve through
+// every point that never overshoots — so speed eases between hops instead
+// of snapping at each fix, and the van never rolls backwards
+function monotoneTangents(x, y) {
+  const n = x.length, d = [], m = new Array(n);
+  for (let i = 0; i < n - 1; i++) d.push(x[i + 1] > x[i] ? (y[i + 1] - y[i]) / (x[i + 1] - x[i]) : 0);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) { m[i] = m[i + 1] = 0; continue; }
+    const a = m[i] / d[i], b = m[i + 1] / d[i], h = a * a + b * b;
+    if (h > 9) { const k = 3 / Math.sqrt(h); m[i] = k * a * d[i]; m[i + 1] = k * b * d[i]; }
+  }
+  return m;
+}
 
 function startPlayback() {
   if (playback.active || latestPoints.length < 2) return;
@@ -749,11 +780,34 @@ function startPlayback() {
   $("play-btn").textContent = "⏹";
   map.closePopup();
 
-  // constant road speed: progress is by distance, not by wall-clock gaps
-  // (else every night at a campsite would be a long awkward pause)
-  const cum = [0];
-  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + haversineKm(pts[i - 1], pts[i]));
+  // cum: distance along the route. vt: "virtual drive time" — each hop takes
+  // as long as it would at the speed the van really did it, so nights at a
+  // campsite cost nothing but a motorway stretch flies past a mountain pass
+  const cum = [0], vt = [0];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const km = haversineKm(a, b);
+    let kmh = PLAY_CRUISE_KMH;
+    if (trustedHop(a, b)) {
+      const v = (km / (b.ts - a.ts)) * 3600;
+      if (v >= PLAY_MOVING_KMH) kmh = Math.min(v, PLAY_MAX_KMH);
+    }
+    cum.push(cum[i - 1] + km);
+    vt.push(vt[i - 1] + km / kmh);
+  }
   const total = cum[cum.length - 1] || 1;
+  const vtTotal = vt[vt.length - 1] || 1;
+  const tan = monotoneTangents(vt, cum);
+
+  // a spot on the route by distance (for peeking back/ahead when steering)
+  const lonAt = (dist) => {
+    dist = Math.max(0, Math.min(total, dist));
+    let lo = 0, hi = cum.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (cum[mid] <= dist) lo = mid; else hi = mid; }
+    const span = cum[hi] - cum[lo];
+    const u = span > 0 ? (dist - cum[lo]) / span : 0;
+    return pts[lo].lon + (pts[hi].lon - pts[lo].lon) * u;
+  };
 
   // tuck away every photo & camp marker; each returns as the van drives past
   playback.reveals = [];
@@ -766,7 +820,8 @@ function startPlayback() {
   let revealIdx = 0;
 
   routeLine.setStyle({ opacity: 0.25 }); // the road ahead, faintly promised
-  playLine.setLatLngs([[pts[0].lat, pts[0].lon]]).addTo(map);
+  const drawn = [[pts[0].lat, pts[0].lon], [pts[0].lat, pts[0].lon]]; // passed vertices + moving tip
+  playLine.setLatLngs(drawn).addTo(map);
   vanMarker.setLatLng([pts[0].lat, pts[0].lon]);
   map.fitBounds(routeLine.getBounds().pad(0.15));
 
@@ -774,30 +829,59 @@ function startPlayback() {
   chip.hidden = false;
   $("now-card").hidden = true; // the stage belongs to the little van
 
+  // 🚐 faces west; mirror it while the road heads east. judged over a short
+  // window with a dead zone so hairpins don't make it flicker
+  const vanEl = vanMarker.getElement();
+  let east = false;
+  vanEl?.classList.remove("east");
+
+  // day n counts calendar days (local), not 24h blocks since departure
+  const midnight = (ts) => new Date(ts * 1000).setHours(0, 0, 0, 0);
+  const day0 = midnight(pts[0].ts);
+  const calendarDay = (ts) => Math.round((midnight(ts) - day0) / 86_400_000) + 1;
+
   const t0 = performance.now();
   let seg = 0;
-  const drawn = [[pts[0].lat, pts[0].lon]]; // vertices passed so far + moving tip
+  let lastChip = "";
 
   const frame = (now) => {
     const f = Math.min(1, (now - t0) / PLAYBACK_MS);
-    const dist = f * total;
-    while (seg < pts.length - 2 && cum[seg + 1] <= dist) {
+    const tau = f * vtTotal;
+    while (seg < pts.length - 2 && vt[seg + 1] <= tau) {
       seg++;
-      drawn.push([pts[seg].lat, pts[seg].lon]);
+      drawn.splice(drawn.length - 1, 0, [pts[seg].lat, pts[seg].lon]);
     }
+    // hermite step along this hop
+    const h = vt[seg + 1] - vt[seg];
+    const s = h > 0 ? Math.min(1, Math.max(0, (tau - vt[seg]) / h)) : 1;
+    const s2 = s * s, s3 = s2 * s;
+    let dist =
+      (2 * s3 - 3 * s2 + 1) * cum[seg] + (s3 - 2 * s2 + s) * h * tan[seg] +
+      (-2 * s3 + 3 * s2) * cum[seg + 1] + (s3 - s2) * h * tan[seg + 1];
+    dist = Math.max(cum[seg], Math.min(cum[seg + 1], dist));
+
     const a = pts[seg], b = pts[seg + 1];
     const span = cum[seg + 1] - cum[seg];
-    const u = span > 0 ? Math.min(1, (dist - cum[seg]) / span) : 1;
+    const u = span > 0 ? (dist - cum[seg]) / span : s;
     const tip = [a.lat + (b.lat - a.lat) * u, a.lon + (b.lon - a.lon) * u];
-    playLine.setLatLngs([...drawn, tip]);
+    drawn[drawn.length - 1] = tip;
+    playLine.setLatLngs(drawn);
     vanMarker.setLatLng(tip);
+
+    const dLon = lonAt(dist + FLIP_WINDOW_KM) - lonAt(dist - FLIP_WINDOW_KM);
+    const deadZone = 0.002; // ~150 m of longitude: basically straight north/south
+    if (dLon > deadZone && !east) { east = true; vanEl?.classList.add("east"); }
+    else if (dLon < -deadZone && east) { east = false; vanEl?.classList.remove("east"); }
 
     const ts = a.ts + (b.ts - a.ts) * u;
     while (revealIdx < playback.reveals.length && playback.reveals[revealIdx].ts <= ts) {
       const r = playback.reveals[revealIdx++];
       r.layer.addLayer(r.marker);
     }
-    chip.textContent = t("replayChip", { n: Math.floor((ts - pts[0].ts) / 86400) + 1, d: fmtDay(ts) });
+    // clock only when the timing is real — backfilled stretches get the day
+    const vars = { n: calendarDay(ts), d: fmtDay(ts) };
+    const text = trustedHop(a, b) ? t("replayChipTime", { ...vars, h: fmtClock(ts) }) : t("replayChip", vars);
+    if (text !== lastChip) chip.textContent = lastChip = text;
 
     if (f < 1) playback.raf = requestAnimationFrame(frame);
     else stopPlayback();
@@ -815,6 +899,7 @@ function stopPlayback() {
   map.removeLayer(playLine);
   const last = latestPoints[latestPoints.length - 1];
   vanMarker.setLatLng([last.lat, last.lon]);
+  vanMarker.getElement()?.classList.remove("east");
   $("playback-chip").hidden = true;
   $("now-card").hidden = false;
   $("play-btn").textContent = "▶️";
