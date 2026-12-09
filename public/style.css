@@ -245,6 +245,10 @@ html, body {
   50%      { transform: translateY(-3px); }
 }
 
+/* 🚐 faces west; mirror it while the replay heads east */
+.van-icon .van-glyph { display: inline-block; transition: transform 0.35s ease; }
+.van-icon.east .van-glyph { transform: scaleX(-1); }
+
 /* trip over: the van is parked — no pulse, no bobbing, just resting */
 .van-icon.parked::before { display: none; }
 .van-icon.parked .van-emoji { animation: none; }
